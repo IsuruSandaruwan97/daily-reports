@@ -309,7 +309,10 @@ def points(now; old):
   else (now - old | round) as $p
     | if $p == 0 then "" elif $p > 0 then " ▲ \($p) pts" else " ▼ \(-$p) pts" end end;
 def plural(n; one; many): if n == 1 then "\(n) \(one)" else "\(n) \(many)" end;
+# Not for use with |=, where jq 1.6 turns the result into null.
 def epoch: try (sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601) catch null;
+def unread: "incomplete: \(plural(.; "container"; "containers")) could not be read";
+def complete: .ok == true and (.unread // 0) == 0;
 def ignored(list): ascii_downcase as $x
   | any(list[]; . as $i | $x == $i or (($i | startswith("*.")) and ($x | endswith($i[1:]))));
 def csv: ascii_downcase | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""));
@@ -362,7 +365,7 @@ collect_linux() {
 # Only read commands: ps, info, inspect, stats, service ls, service ps.
 # The templates pick single fields, so container environments are never read.
 collect_docker() {
-  local ids=() services=() tasks=() swarm
+  local ids=() services=() tasks=() swarm unread=0
   local container_fmt service_fmt task_fmt
   printf '{"ok":false,"reason":"no answer"}' >"$TMP/docker.json"
 
@@ -371,16 +374,20 @@ collect_docker() {
   : >"$TMP/containers" && : >"$TMP/stats" && : >"$TMP/services"
   : >"$TMP/replicas" && : >"$TMP/tasks"
 
-  container_fmt='{"id":{{json .Id}},"name":{{json .Name}},"created":{{json .Created}},'
-  container_fmt+='"state":{{json .State.Status}},"exit":{{json .State.ExitCode}},"error":{{json .State.Error}},'
-  container_fmt+='"health":{{if .State.Health}}{{json .State.Health.Status}}{{else}}null{{end}},'
+  # The whole State, because Docker leaves Health out when there is no health
+  # check, and asking for a missing field fails for that container.
+  container_fmt='{"id":{{json .Id}},"name":{{json .Name}},"created":{{json .Created}},"state":{{json .State}},'
   container_fmt+='"restarts":{{json .RestartCount}},"policy":{{json .HostConfig.RestartPolicy.Name}},'
   container_fmt+='"labels":{{json .Config.Labels}}}'
   if ((${#ids[@]} > 0)); then
-    # A container can vanish between the two calls, so the exit code is ignored.
+    # A container can vanish between the two calls, so the exit code says little.
+    # What counts is whether one that is still there was left out.
     timeout 60 docker inspect --type container --format "$container_fmt" "${ids[@]}" \
       >"$TMP/containers" 2>/dev/null
-    [[ -s $TMP/containers ]] || return 0
+    timeout 30 docker ps -aq --no-trunc >"$TMP/ids.now" 2>/dev/null || return 0
+    unread=$(jq -rn --slurpfile c "$TMP/containers" --rawfile before "$TMP/ids" --rawfile now "$TMP/ids.now" '
+      ($before | split("\n") | map(select(. != ""))) as $listed | ($now | split("\n")) as $there
+      | [$listed[] | select(IN($there[]))] - [$c[].id] | length' 2>/dev/null) || return 0
     timeout 60 docker stats --no-stream --no-trunc \
       --format '{"id":{{json .ID}},"mem":{{json .MemUsage}}}' >"$TMP/stats" 2>/dev/null
   fi
@@ -407,14 +414,16 @@ collect_docker() {
   fi
 
   jq -n --slurpfile c "$TMP/containers" --slurpfile s "$TMP/stats" --slurpfile v "$TMP/services" \
-    --slurpfile r "$TMP/replicas" --slurpfile t "$TMP/tasks" "$JQ_LIB"'
+    --slurpfile r "$TMP/replicas" --slurpfile t "$TMP/tasks" --argjson unread "$unread" "$JQ_LIB"'
     def units: {"B": 1, "kB": 1000, "KB": 1000, "MB": 1e6, "GB": 1e9, "TB": 1e12,
       "KiB": 1024, "MiB": 1048576, "GiB": 1073741824, "TiB": 1099511627776};
     def membytes: split(" / ")[0]
       | (capture("^(?<n>[0-9.]+)(?<u>[A-Za-z]+)$") // null)
       | if . == null then null else (.n | tonumber) * (units[.u] // 0) end;
-    {ok: true,
-     containers: ($c | map(. as $x | .name |= ltrimstr("/") | .created |= epoch | .labels |= (. // {})
+    {ok: true, unread: $unread,
+     containers: ($c | map(. as $x | .name |= ltrimstr("/") | .created = ($x.created | epoch) | .labels |= (. // {})
+       | .state = $x.state.Status | .exit = $x.state.ExitCode | .error = $x.state.Error
+       | .health = $x.state.Health.Status | .finished = ($x.state.FinishedAt // "" | epoch)
        | .mem = ([$s[] | select(.id == $x.id) | .mem | membytes][0]))),
      services: ($v | map(. as $x | .labels |= (. // {})
        | (([$r[] | select(.name == $x.name) | .replicas][0] // "0/0")
@@ -518,7 +527,8 @@ collect_dokploy() {
 }
 
 # Apps Dokploy knows but Docker does not have. They may live on another server,
-# so ask Dokploy before calling one down.
+# so ask Dokploy before calling one down. Dokploy uses its own name for the app as
+# the name of the Swarm service, the Swarm stack or the Compose project.
 find_missing_apps() {
   local type id key status server
   : >"$TMP/missing.nd"
@@ -532,7 +542,7 @@ find_missing_apps() {
   done < <(jq -r --slurpfile d "$TMP/docker.json" '
     if .ok and $d[0].ok then
       ([$d[0].services[] | .name, .labels["com.docker.stack.namespace"]]
-       + [$d[0].containers[] | .name, .labels["com.docker.compose.project"]]) as $have
+       + [$d[0].containers[] | .labels["com.docker.compose.project"]]) as $have
       | .apps[] | select(.key as $k | $have | index($k) | not)
       | [.type, .id, .key, (.status // "")] | @tsv
     else empty end' "$TMP/dokploy.json")
@@ -553,40 +563,72 @@ build_apps() {
     | ([$k.apps[] | {(.key): .status}] | add // {}) as $status
     | def group: if IN("dokploy", "dokploy-postgres", "dokploy-redis", "dokploy-traefik",
           "dokploy-monitoring") then "dokploy" else . end;
-      def level: {finished: 0, stopped: 1, unknown: 2, ok: 3, starting: 4,
+      def level: {finished: 0, stopped: 1, unknown: 2, ok: 3, starting: 4, partly: 4.5,
           unhealthy: 5, restarting: 6, down: 7}[.];
+      def total: [.[] | numbers] | if length > 0 then add else null end;
+      def restarts: .restarts as $n
+        | if $seen != null and $seen[.id] != null then [$n - $seen[.id], 0] | max
+          elif (.created // 0) >= $start then $n else null end;
+      def no_policy: .policy | IN("no", "", null);
+      # The state of a container that should be up
+      def running($re):
+        if .state == "restarting" then "restarting"
+        elif .state != "running" then "down"
+        elif .health == "unhealthy" then "unhealthy"
+        elif ($re // 0) >= $crash then "restarting" else "ok" end;
 
-      ([($d.containers // [])[]
-        | . as $c | .labels as $l
-        | select($l["com.docker.swarm.service.name"] == null)
-        | ($l["com.docker.compose.project"] // .name | group) as $key
-        | (.restarts as $n
-           | if $seen != null and $seen[$c.id] != null then [$n - $seen[$c.id], 0] | max
-             elif ($c.created // 0) >= $start then $n else null end) as $re
-        | select((.state == "exited" and (.policy | IN("no", "", null))
-            and $l["com.docker.compose.project"] == null) | not)
-        | {key: $key, mem, restarts: $re, label: $l["dokploy.application"], run: 0, want: 0, state:
-            (if .state == "running" then
-               (if .health == "unhealthy" then "unhealthy"
-                elif ($re // 0) >= $crash then "restarting" else "ok" end)
-             elif .state == "restarting" then "restarting"
+      # Compose: all containers of a project are one app.
+      ([[($d.containers // [])[]
+          | select(.labels["com.docker.swarm.service.name"] == null and .labels["com.docker.compose.project"] != null
+              and (.labels["com.docker.compose.oneoff"] // "" | ascii_downcase) != "true")]
+        | group_by(.labels["com.docker.compose.project"])[]
+        | . as $all | (map(.created // 0) | max) as $newest
+        | (.[0].labels["com.docker.compose.project"] | group) as $key | $status[$key] as $asked
+        # Leave out what an earlier deploy left behind, and jobs that are done.
+        | map(. as $c
+            | select((.state | IN("exited", "dead", "created")) and (
+                any($all[]; (.created // 0) > ($c.created // 0)
+                  and .labels["com.docker.compose.service"] == $c.labels["com.docker.compose.service"]
+                  and .labels["com.docker.compose.container-number"] == $c.labels["com.docker.compose.container-number"])
+                or (.state != "created" and .finished != null and .finished < $newest)
+                or (.state == "exited" and .exit == 0 and .policy != "always" and .policy != "unless-stopped")) | not)
+            | restarts as $re | . + {re: $re, now: running($re)}) as $mine
+        | ([$mine[] | select(.now == "ok")] | length) as $up
+        # Without an answer from Dokploy, the restart policy has to tell: Docker
+        # itself brings these back unless someone stopped them.
+        | (if $asked != null then $asked == "idle"
+           else all($mine[]; .state == "paused" or (.state == "exited" and (.policy | IN("always", "unless-stopped")))) end) as $on_purpose
+        | {key: $key, mem: ([$mine[].mem] | total), run: $up, want: ($mine | length),
+           restarts: (if any($mine[]; .re == null) then null else [$mine[].re] | add // 0 end),
+           label: ([$mine[].labels["dokploy.application"] | strings][0]), asked: ($asked != null), state:
+            (if $up > 0 and $up == ($mine | length) then "ok"
+             elif $up == 0 and $on_purpose and all($mine[]; .now == "down") then "stopped"
+             elif ($d.unread // 0) > 0 and all($mine[]; .now | IN("ok", "down")) then "unknown"
+             else [$mine[].now | select(. != "ok")] | max_by(level) // "down" end)}]
+      # Containers started without Compose or Swarm
+      + [($d.containers // [])[]
+        | select(.labels["com.docker.swarm.service.name"] == null and .labels["com.docker.compose.project"] == null)
+        | select((.state == "exited" and no_policy) | not)
+        | restarts as $re
+        | {key: (.name | group), mem, restarts: $re, label: .labels["dokploy.application"], run: 0, want: 0, state:
+            (if .state | IN("running", "restarting") then running($re)
              elif .state == "paused" then "stopped"
-             elif .state == "created" then
-               (if .policy | IN("no", "", null) then "finished" else "down" end)
+             elif .state == "created" then (if no_policy then "finished" else "down" end)
              elif .state == "dead" or (.error // "") != "" then "down"
              elif .policy | IN("always", "unless-stopped") then "stopped"
-             elif .exit == 0 then "finished"
-             elif (.exit | IN(137, 143)) and $status[$key] == "idle" then "stopped"
-             else "down" end)}]
+             elif .exit == 0 then "finished" else "down" end)}]
       + [($d.services // [])[] | select(.job | not)
         | . as $s
         | ([.ended[] | select(. != null and . >= $start)] | length) as $re
         | ([$d.containers[] | select(.labels["com.docker.swarm.service.name"] == $s.name
             and .state == "running")]) as $mine
         | {key: (.labels["com.docker.stack.namespace"] // .name | group),
-           mem: ([$mine[].mem | numbers] | if length > 0 then add else null end),
+           mem: ([$mine[].mem] | total),
            restarts: $re, more: ($re >= 4 and $re == (.ended | length)),
-           label: ([$mine[].labels["dokploy.application"] | strings][0]), run, want, state:
+           label: ([$mine[].labels["dokploy.application"] | strings][0]), want,
+           # A crash loop cannot be pinned on one copy, so then none counts as up.
+           run: (if $re >= $crash then 0
+             else [.run - ([$mine[] | select(.health == "unhealthy")] | length), 0] | max end), state:
             (if .want == 0 then "stopped"
              elif any($mine[]; .health == "unhealthy") then "unhealthy"
              elif $re >= $crash then "restarting"
@@ -603,23 +645,26 @@ build_apps() {
            last: max_by(.at)}}) | add // {}) as $deploys
 
     | ([$missing[] | select(.where == "here") | {key,
-          state: (if .status == "done" then "down" else "stopped" end), viaDokploy: true}]
+          state: (if ($d.unread // 0) > 0 then "unknown" elif .status == "done" then "down" else "stopped" end),
+          viaDokploy: true}]
        + (if $d.ok then [] else [$k.apps[] | {key, state: "unknown"}] end)) as $extra
 
     | ($parts + $extra | group_by(.key) | map(
-        (map(.state) | max_by(level)) as $worst
-        | .[0].key as $key
+        .[0].key as $key
+        | (map(.state) | max_by(level)) as $lowest
+        # Every part of Dokploy itself matters, so there one part down is down.
+        | (if ($lowest | level) >= 5 and $key != "dokploy" and any(.[]; .run > 0) then "partly" else $lowest end) as $worst
         | {key: $key,
            name: (if $key == "dokploy" then "Dokploy"
              else $names[$key] // $deploys[$key].name // ([.[].label | strings][0]) // $key end),
            state: (if $worst == "finished" then "stopped" else $worst end),
            parts: length, bad: (map(select(.state | level >= 5)) | length),
            run: (map(.run // 0) | add), want: (map(.want // 0) | add),
-           mem: ([.[].mem | numbers] | if length > 0 then add else null end),
+           mem: ([.[].mem] | total),
            restarts: (if any(.[]; .restarts == null and .viaDokploy != true) then null
              else map(.restarts // 0) | add end),
            more_restarts: any(.[]; .more == true),
-           needs: (["docker"] + if any(.[]; .viaDokploy) then ["dokploy"] else [] end),
+           needs: (["docker"] + if any(.[]; .viaDokploy or .asked) then ["dokploy"] else [] end),
            deploys: (if $k.ok and $k.skipped != true and $key != "dokploy" then $deploys[$key] // {ok: 0, failed: 0, more: false, last: null}
              else null end)})) as $all
     | ($all | group_by(.name) | map(select(length > 1) | .[0].name)) as $twice
@@ -928,8 +973,11 @@ find_problems() {
            rank: (if .state == "unhealthy" then 1 else 2 end),
            text: ("*\(.name | safe(40))* "
              + {down: "is down", restarting: "keeps restarting", unhealthy: "is unhealthy"}[.state]
-             + (if .want > 1 and .run > 0 and .run < .want then " (\(.run) of \(.want) running)"
-                elif .parts > 1 then " (\(.bad) of \(.parts) parts)" else "" end))}),
+             + (if .parts > 1 then " (\(.bad) of \(.parts) parts)" else "" end))}),
+      ($apps[0][] | select(.state == "partly")
+        # The lowest rank, so the hourly check posts again when it gets worse.
+        | {id: "app:\(.key)", name, needs, level: "yellow", rank: 0,
+           text: "*\(.name | safe(40))* is only partly up (\(.run) of \(.want))"}),
       ($apps[0][] | select(.deploys != null) | . as $a | .deploys
         | (.last.status == "error" and
            (.last.at >= $since or $s.open["deploy:\($a.key)"] != null)) as $open
@@ -972,6 +1020,7 @@ render_full() {
 
     [(if $c.ok then empty else "Cloudflare data is \(if $c.hosts then "incomplete" else "missing" end): \($c.reason | safe(200))" end),
      (if $d.ok then empty else "Docker data is missing: \($d.reason)" end),
+     (if ($d.unread // 0) > 0 then "Docker data is \($d.unread | unread)" else empty end),
      (if $k.ok then empty else "Dokploy data is missing: \($k.reason)" end),
      (if $k.partial then "Dokploy did not list every app or domain" else empty end)] as $gaps
     | ($problems[0] | map((if .level == "red" then "🔴 " else "🟡 " end) + .text)) as $bad
@@ -1030,12 +1079,12 @@ render_full() {
     + (["*Apps*" + (if $k.ok and $k.skipped != true then " (deploys: ok/failed)" else "" end)]
       + (if ($a | length) == 0 then [if $d.ok then "No apps found." else "No data." end] else
           # Problems sort first, so cutting the end only drops healthy apps.
-          ([$a[] | select(.state | IN("down", "restarting", "unhealthy"))] | length) as $n
+          ([$a[] | select(.state | IN("down", "restarting", "unhealthy", "partly"))] | length) as $n
           | ([40, $n] | max) as $show
-          | ($a[0:$show] | map({down: "🔴", restarting: "🔴", unhealthy: "🔴", starting: "🟡",
+          | ($a[0:$show] | map({down: "🔴", restarting: "🔴", unhealthy: "🔴", partly: "🟡", starting: "🟡",
                 ok: "🟢", stopped: "⚪", unknown: "⚪"}[.state]
               + " *\(.name | safe(32))*"
-              + (if .state == "ok" then "" else " " + {down: "down", restarting: "restarting", unhealthy: "unhealthy",
+              + (if .state == "ok" then "" elif .state == "partly" then " \(.run) of \(.want) up" else " " + {down: "down", restarting: "restarting", unhealthy: "unhealthy",
                   starting: "starting", stopped: "stopped", unknown: "status unknown"}[.state] end)
               + ([(if .mem != null then .mem | fbytes else empty end),
                   (if .deploys then (if .deploys.more then "+" else "" end) as $p
@@ -1098,10 +1147,11 @@ compare_check() {
     | {cloudflare: "Cloudflare", docker: "Docker", dokploy: "Dokploy"} as $title
     # Running the same hour twice must not count a failure twice.
     | (if $s.last_end == $until then $s.fails_before // {} else $s.fails // {} end) as $before
-    | ($src | with_entries(.value = (if .value.ok then 0 else ($before[.key] // 0) + 1 end))) as $fails
+    | ($src | with_entries(.value = (if .value | complete then 0 else ($before[.key] // 0) + 1 end))) as $fails
     | ($now[0] + [$fails | to_entries[] | select(.value >= 2) | .key as $n
         | {id: "source:\($n)", name: $title[$n], needs: [], level: "yellow", rank: 1,
-           text: "*\($title[$n])* is not answering: \($src[$n].reason | safe(200))"}]) as $cur
+           text: ("*\($title[$n])* " + if $src[$n].ok then "data is \($src[$n].unread | unread)"
+             else "is not answering: \($src[$n].reason | safe(200))" end)}]) as $cur
     | ($s.open // {}) as $open
     | [$cur[] | . as $p | $open[.id] as $o
         | .kind = (if $o == null or .rank > $o.rank then "new"
@@ -1118,7 +1168,7 @@ compare_check() {
            # Someone removed the settings of its source: forget it quietly.
            drop: any(($o.needs + if $type == "source" then [$what] else [] end)[]; $src[.].skipped == true),
            keep: (any($o.needs[]; $src[.].ok != true)
-             or ($type == "source" and $src[$what].ok != true)
+             or ($type == "source" and ($src[$what] | complete | not))
              or ($type == "app" and ($app.state | IN("starting", "unknown")))),
            text: ("*\($o.name | safe(60))* " + (
              if $type == "app" then (if $app == null then "was removed" elif $app.state == "stopped"
@@ -1200,7 +1250,7 @@ probe_sources() {
   fi
 
   collect_docker
-  docker=$(jq -r 'if .ok then "" else .reason end' "$TMP/docker.json")
+  docker=$(jq -r "$JQ_LIB"' if .ok != true then .reason elif .unread > 0 then .unread | unread else "" end' "$TMP/docker.json")
   (collect_linux) 2>/dev/null || server='could not read memory and disk numbers'
 
   jq -n --arg cf "$cf" --arg docker "$docker" --arg dokploy "$dokploy" --arg server "$server" \
@@ -1213,7 +1263,8 @@ probe_sources() {
 render_test() { # NOTE
   jq --arg note "$1" --arg name "$REPORT_NAME" --arg next "$NEXT_TEXT" --arg zone "$TIMEZONE" "$JQ_LIB"'
     (["✅ *\($name | safe(100)) is connected*"]
-      + map(if .e == "skipped" then "⚪ \(.n) is not set up" elif .e == "" then "🟢 \(.n) answered\(.i)" else "🔴 \(.n) did not answer: \(.e | safe(100))" end)
+      + map(if .e == "skipped" then "⚪ \(.n) is not set up" elif .e == "" then "🟢 \(.n) answered\(.i)" elif .e | startswith("incomplete") then "🟡 \(.n) data is \(.e | safe(100))"
+          else "🔴 \(.n) did not answer: \(.e | safe(100))" end)
       + ["Next report: \($next) (\($zone))"]
       + (if $note != "" then [$note] else [] end) | join("\n") | md) as $block
     | message(if all(.[]; .e | IN("", "skipped")) then "#2eb67d" else "#f5a623" end;

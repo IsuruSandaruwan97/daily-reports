@@ -49,9 +49,29 @@ echo "$*" >>"$FAKE/docker_calls"
 [[ $(jq -r '.docker_down // false' "$FAKE/world.json") == true ]] && exit 1
 w() { jq "$@" "$FAKE/world.json"; }
 case "$1 ${2:-}" in
-  'ps -aq') w -r '.containers[].id' ;;
+  'ps -aq')
+    # A container marked gone is in the first list only.
+    w -r --arg again "$(grep -c '^ps -aq' "$FAKE/docker_calls")" \
+      '.containers[] | select(.gone != true or $again == "1") | .id' ;;
   'inspect --type')
-    if [[ $3 == container ]]; then w -c '.containers[] | del(.mem)'; else w -c '.tasks[]?'; fi ;;
+    [[ $3 == container ]] || { w -c '.tasks[]?'; exit; }
+    # Like the real one: Health is only there with a health check, and a template
+    # that asks for a missing field fails for that container.
+    w -r --arg format "$5" '
+      def field($p): reduce ($p | split(".")[1:][]) as $x (.;
+        if type == "object" and has($x) then .[$x] else error("map has no entry for key \($x)") end);
+      .containers[] | select(.gone != true)
+      | (if .broken then {} else {Id: .id, Name: .name, Created: .created, RestartCount: .restarts,
+          State: ({Status: .state, ExitCode: .exit, Error: .error, FinishedAt: (.finished // "0001-01-01T00:00:00Z")}
+            + (if .health then {Health: {Status: .health, FailingStreak: 0, Log: []}} else {} end)),
+          HostConfig: {RestartPolicy: {Name: .policy}}, Config: {Env: ["MODE=never-read"], Labels: .labels}} end) as $c
+      | try ($format
+          | gsub("\\{\\{if (?<p>[^}]+)\\}\\}(?<a>.*?)\\{\\{else\\}\\}(?<b>.*?)\\{\\{end\\}\\}";
+              . as $m | if ($c | field($m.p)) then $m.a else $m.b end)
+          | gsub("\\{\\{json (?<p>[^}]+)\\}\\}"; .p as $p | $c | field($p) | tojson))
+        catch "template parsing error: \(.)"' >"$FAKE/inspect.$$"
+    grep -v '^template parsing error' "$FAKE/inspect.$$"
+    ! grep '^template parsing error' "$FAKE/inspect.$$" >&2 ;;
   'stats --no-stream') w -c '.containers[] | select(.state == "running") | {id, mem: "\(.mem)MiB / 8GiB"}' ;;
   'info --format') echo true ;;
   'service ls')
@@ -190,6 +210,33 @@ world() {
        {count: 95, dimensions: {clientRequestHTTPHost: "blog.example.com", clientRequestPath: "/hello-world"}}]}
   ' >"$FAKE/world.json"
 }
+
+# compose_app STATUS CONTAINERS: adds the Compose app "board" with this status in
+# Dokploy. CONTAINERS is a jq list with what differs from a healthy container.
+compose_app() {
+  change --arg status "$1" '
+    .dokploy_apps += [{type: "compose", id: "id-board", name: "board", key: "board-a1b2c3", status: $status}]
+    | .containers += [('"$2"')[]
+        | (.service // "web") as $service | (.number // 1) as $number | (.project // "board-a1b2c3") as $project
+        | {id: "k-\($service)-\($number)", name: "/\($project)-\($service)-\($number)", created: "2026-12-30T10:00:00.5Z",
+           state: "running", exit: 0, error: "", health: null, restarts: 0, policy: "unless-stopped", mem: 100,
+           labels: {"com.docker.compose.project": $project, "com.docker.compose.service": $service,
+             "com.docker.compose.container-number": "\($number)", "com.docker.compose.oneoff": "False"}} * .]'
+}
+
+# Both modes at 9 PM, with the messages in full.json and check.json. No file
+# means no message.
+both() {
+  forget
+  run "$T21"
+  cp -- "$FAKE/sent.json" "$FAKE/full.json"
+  forget
+  rm -f "$FAKE/check.json"
+  run "$T21" --check
+  [[ ! -e $FAKE/sent.json ]] || cp -- "$FAKE/sent.json" "$FAKE/check.json"
+}
+full() { cp -- "$FAKE/full.json" "$FAKE/sent.json" && "$@"; }
+hourly() { rm -f "$FAKE/sent.json"; [[ ! -e $FAKE/check.json ]] || cp -- "$FAKE/check.json" "$FAKE/sent.json"; "$@"; }
 
 # Replaces settings in the test env file.
 set_env() {
@@ -757,6 +804,173 @@ test_other_server() {
   run "$T21"
   check 'app on another server is left out' hasnt '*far*'
   check 'app missing here is down' has '*gone* is down'
+}
+
+# --- Tests: Compose and Swarm apps --------------------------------------------
+
+test_compose_up() {
+  compose_app 'done' '[{service: "web"}, {service: "db", mem: 50, health: "healthy"}]'
+  both
+  check 'green, once, memory added up' full has '🟢 *board* · 150 MB · deploys 0/0'
+  check 'one row' [ "$(jq -r '.. | strings' "$FAKE/full.json" | grep -c '\*board\*')" = 1 ]
+  check 'no problem' full color "$GREEN"
+  check 'check is silent' hourly silent
+}
+
+test_compose_new_container() {
+  compose_app 'done' '[{created: "2026-12-30T19:00:00Z", restarts: 1}]'
+  run "$T21"
+  check 'restarts of a container made in this period are known' has '🟢 *board* · 100 MB · deploys 0/0 · 1 restart'
+}
+
+test_compose_no_health_check() {
+  compose_app 'done' '[{}]'
+  both
+  check 'running' full has '🟢 *board* · 100 MB'
+  check 'check is silent' hourly silent
+  check 'never reads container environments' [ -z "$(grep -E 'Config[^.]|\.Env|json \.\}' "$FAKE/docker_calls")" ]
+}
+
+test_compose_partly_up() {
+  compose_app 'done' '[{service: "web"}, {service: "db"}, {service: "jobs", state: "exited", exit: 1, finished: "2026-12-30T20:00:00Z"}]'
+  both
+  check 'yellow row' full has '🟡 *board* 2 of 3 up · 200 MB'
+  check 'yellow problem' full has '🟡 *board* is only partly up (2 of 3)'
+  check 'yellow bar' full color "$YELLOW"
+  check 'same in the check' hourly has '🟡 *board* is only partly up (2 of 3)'
+  check 'yellow check' hourly color "$YELLOW"
+  forget
+  run $((T21 + HOUR)) --check
+  check 'not repeated' silent
+  change '(.containers[] | select(.id | startswith("k-"))) |= (.state = "exited" | .exit = 1 | .finished = "2026-12-30T22:30:00Z")'
+  run $((T21 + 2 * HOUR)) --check
+  check 'fully down is new' has '🔴 *board* is down'
+}
+
+test_compose_unhealthy() {
+  compose_app 'done' '[{service: "web", health: "unhealthy"}, {service: "db"}]'
+  both
+  check 'does not count as up' full has '🟡 *board* 1 of 2 up'
+  change '(.containers[] | select(.id == "k-db-1")).state = "restarting"'
+  both
+  check 'none up' full has '🔴 *board* restarting'
+}
+
+test_compose_down() {
+  compose_app 'done' '[{service: "web", state: "exited", exit: 137, finished: "2026-12-30T20:00:00Z"},
+    {service: "db", state: "exited", exit: 0, policy: "no", finished: "2026-12-30T20:00:00Z"}]'
+  both
+  check 'red row' full has '🔴 *board* down'
+  check 'red problem' full has '🔴 *board* is down'
+  check 'red bar' full color "$RED"
+  check 'same in the check' hourly has '🔴 *board* is down'
+}
+
+test_compose_never_started() {
+  compose_app 'done' '[{service: "web", state: "created", error: "port is already allocated", policy: "no"}, {service: "db", created: "2026-12-30T10:00:03Z"}]'
+  both
+  check 'counts as not up' full has '🟡 *board* 1 of 2 up'
+}
+
+test_compose_leftovers() {
+  # A renamed service, a replaced container, a one-off command and a finished job
+  compose_app 'done' '[{service: "web"},
+    {service: "old-web", state: "exited", exit: 137, created: "2026-12-20T10:00:00Z", finished: "2026-12-30T09:59:58Z"},
+    {service: "web", id: "k-before", state: "exited", exit: 137, created: "2026-12-20T10:00:00Z", finished: "2026-12-30T10:00:02Z"},
+    {service: "shell", state: "exited", exit: 1, finished: "2026-12-30T11:00:00Z", labels: {"com.docker.compose.oneoff": "True"}},
+    {service: "migrate", state: "exited", policy: "no", finished: "2026-12-30T10:00:05Z"}]'
+  both
+  check 'green' full has '🟢 *board* · 100 MB'
+  check 'no problem' full color "$GREEN"
+  check 'check is silent' hourly silent
+}
+
+test_compose_copies() {
+  # The second copy is newer, but that does not make the first one a leftover.
+  compose_app 'done' '[{number: 1, state: "exited", exit: 1, finished: "2026-12-30T20:00:00Z"},
+    {number: 2, created: "2026-12-30T10:00:02Z"}]'
+  both
+  check 'copy that crashed counts' full has '🟡 *board* 1 of 2 up'
+}
+
+test_compose_stopped() {
+  local down='[{state: "exited", exit: 1, policy: "no", finished: "2026-12-30T20:00:00Z"}]'
+  compose_app idle "$down"
+  both
+  check 'grey' full has '⚪ *board* stopped'
+  check 'no alert' full color "$GREEN"
+  check 'check is silent' hourly silent
+}
+
+test_compose_without_dokploy() {
+  set_env DOKPLOY_API_KEY=
+  compose_app 'done' '[{state: "exited", exit: 137, finished: "2026-12-30T20:00:00Z"}]'
+  both
+  check 'policy says stopped on purpose' full has '⚪ *board-a1b2c3* stopped'
+  change '(.containers[] | select(.id == "k-web-1")).policy = "no"'
+  both
+  check 'policy says crashed' full has '🔴 *board-a1b2c3* down'
+}
+
+test_compose_dokploy_outage() {
+  compose_app 'done' '[{state: "exited", exit: 137, finished: "2026-12-30T20:00:00Z"}]'
+  run "$T21" --check
+  check 'down' has '*board* is down'
+  forget
+  change '.dokploy_down = true'
+  run $((T21 + HOUR)) --check
+  check 'not called fixed while Dokploy is silent' silent
+}
+
+test_compose_label_only() {
+  # A container with a similar name, but from another project
+  compose_app 'done' '[{project: "other", name: "/board-a1b2c3-web-1"}, {project: "other", service: "two", name: "/board-a1b2c3"}]'
+  both
+  check 'name does not count' full has '🔴 *board* is down'
+  check 'other project has its own row' full has '🟢 *other* · 200 MB'
+}
+
+test_unreadable_container() {
+  compose_app 'done' '[{service: "web", broken: true}]'
+  both
+  check 'not called down' full hasnt '*board* is down'
+  check 'unknown' full has '⚪ *board* status unknown'
+  check 'says so' full has 'Docker data is incomplete: 1 container could not be read'
+  check 'yellow' full color "$YELLOW"
+  check 'check waits for a second time' hourly silent
+  run $((T21 + HOUR)) --check
+  check 'then reports it' has '*Docker* data is incomplete: 1 container could not be read'
+  check 'still not down' hasnt '*board*'
+  forget
+  run "$T21" --test
+  check 'test message says so' has '1 container could not be read'
+}
+
+test_vanished_container() {
+  change '.containers += [{id: "gone1", gone: true, name: "/x", state: "running", labels: {}}]'
+  both
+  check 'not a problem' full color "$GREEN"
+  check 'check is silent' hourly silent
+}
+
+test_swarm_app() {
+  both
+  check 'up' full has '🟢 *shop* · 90 MB'
+  check 'check is silent' hourly silent
+  change '(.services[] | select(.name == "app-shop-x1y2z3")) |= (.run = 2 | .want = 3)'
+  both
+  check 'some copies' full has '🟡 *shop* 2 of 3 up'
+  check 'some copies in the check' hourly has '🟡 *shop* is only partly up (2 of 3)'
+  app_down shop
+  both
+  check 'down' full has '🔴 *shop* is down'
+  check 'down in the check' hourly has '🔴 *shop* is down'
+}
+
+test_dokploy_part_down() {
+  change '.services += [{id: "s-dp", name: "dokploy-postgres", labels: {}, run: 0, want: 1, update: null}]'
+  both
+  check 'Dokploy itself stays red' full has '🔴 *Dokploy* is down (1 of 2 parts)'
 }
 
 # --- Run them all, a few at a time -------------------------------------------

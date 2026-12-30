@@ -220,7 +220,8 @@ Cloudflare and Dokploy.
 
 ## When it warns
 
-- An app is down, unhealthy, or restarted 3 or more times in the period
+- An app is down, only partly up, unhealthy, or restarted 3 or more times in the
+  period
 - A deploy failed. The hourly check calls it fixed only after a later good deploy
 - A website had more server errors (5xx) than `MAX_5XX_ERRORS` in the period
 - A disk is fuller than `MAX_DISK_PERCENT`, or less memory than
@@ -228,8 +229,27 @@ Cloudflare and Dokploy.
 - Cloudflare, Docker or Dokploy did not answer. The full report says so right
   away, the hourly check after 2 failed checks in a row
 
-Red is for apps and deploys, yellow for the rest. Apps you stopped on purpose get
-a grey dot and no warning. While a source is not answering, its open problems stay
+Red is for apps and deploys, yellow for apps that are partly up and for the rest.
+The full report and the hourly check use the same rules:
+
+| Dot | App |
+| --- | --- |
+| 🟢 | Every container is up |
+| 🟡 | Only some are up, shown as "2 of 3 up", or a Swarm update is running |
+| 🔴 | None are up, or a part of Dokploy itself is down |
+| ⚪ | Stopped on purpose, or its status could not be read. No warning |
+
+- Unhealthy containers and containers that keep restarting do not count as up.
+- A Compose app is one row with the memory of all its containers. They are found by
+  the label `com.docker.compose.project`, never by their name.
+- Left out are stopped containers from earlier deploys, `docker compose run`
+  commands, and jobs that finished without an error.
+- An app from Dokploy counts as stopped on purpose when you stopped it in Dokploy.
+  After `docker stop` in a terminal it shows as down. Without Dokploy's answer, the
+  restart policy decides: Docker restarts a crashed container with `always` or
+  `unless-stopped`, so one that stays stopped was stopped by someone.
+
+While a source is not answering, its open problems stay
 open and are never reported as fixed.
 
 ## Where the numbers come from
