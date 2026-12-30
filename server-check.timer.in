@@ -1,0 +1,12 @@
+# install.sh turns this into /etc/systemd/system/server-check.timer.
+# It needs the timezone too: some are not whole hours away from UTC.
+[Unit]
+Description=Hourly server and website check
+
+[Timer]
+OnCalendar=@CHECK_CALENDAR@
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

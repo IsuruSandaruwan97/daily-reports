@@ -1,0 +1,13 @@
+# install.sh turns this into /etc/systemd/system/server-report.timer.
+# The times come from TIMEZONE and REPORT_HOURS in the env file.
+[Unit]
+Description=Full server and website report
+
+[Timer]
+OnCalendar=@REPORT_CALENDAR@
+AccuracySec=1s
+# Send a missed report once after the server was off.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

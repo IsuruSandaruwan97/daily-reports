@@ -1,0 +1,43 @@
+[Unit]
+Description=Hourly server and website check to Slack
+Documentation=file:///opt/server-report/README.md
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/server-report/report.sh --check
+# Longer than the 10 minutes a run may wait for the other one.
+TimeoutStartSec=25min
+UMask=0077
+
+# The only place it may write, created by systemd for root only.
+StateDirectory=server-report
+StateDirectoryMode=0700
+ProtectSystem=strict
+PrivateTmp=yes
+
+# Of /root, it sees the env file and nothing else.
+ProtectHome=tmpfs
+BindReadOnlyPaths=-/root/.server-report.env
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+# Internet for the APIs, unix for the Docker socket, netlink for DNS lookups.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
