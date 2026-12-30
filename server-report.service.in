@@ -1,12 +1,13 @@
+# install.sh turns this into /etc/systemd/system/server-report.service and fills
+# in the project folder. Run it again after moving the folder.
 [Unit]
-Description=Hourly server and website check to Slack
-Documentation=file:///opt/server-report/README.md
+Description=Full server and website report to Slack
 Wants=network-online.target
 After=network-online.target docker.service
 
 [Service]
 Type=oneshot
-ExecStart=/opt/server-report/report.sh --check
+ExecStart=/bin/bash "@PROJECT_DIR@/report.sh" --full
 # Longer than the 10 minutes a run may wait for the other one.
 TimeoutStartSec=25min
 UMask=0077
@@ -17,9 +18,9 @@ StateDirectoryMode=0700
 ProtectSystem=strict
 PrivateTmp=yes
 
-# Of /root, it sees the env file and nothing else.
+# Of /root and /home, it sees the project folder and nothing else.
 ProtectHome=tmpfs
-BindReadOnlyPaths=-/root/.server-report.env
+BindReadOnlyPaths="@PROJECT_DIR@"
 
 NoNewPrivileges=yes
 CapabilityBoundingSet=

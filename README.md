@@ -22,8 +22,9 @@ It only reads. It never changes anything in Cloudflare, Docker or Dokploy.
 - Optional: websites behind Cloudflare. The Free plan is enough
 - Optional: [Dokploy](https://dokploy.com), for deploy numbers and app names
 
-You never have to edit the code. Every setting is in one file, and the parts you
-do not set up are simply left out.
+You never have to edit the code. Every setting is in one `.env` file, and the parts
+you do not set up are simply left out. Everything runs from the project folder, so
+nothing is copied to other places except four small systemd files.
 
 ## 1. Create the keys
 
@@ -61,15 +62,25 @@ each run makes about 10 requests, plus one per app.
 The script was written against Dokploy v0.32.1. Older versions may lack the
 Read-only type or some of the lists it reads.
 
-## 2. Copy the files to the server
+## 2. Put the project on the server
 
-Replace `YOUR_VPS_IP` with the address of your server and run this in the folder
-with these files. It works the same in PowerShell on Windows and in a terminal on
-Mac or Linux:
+Use `/root/server-report`, or another folder that only root can change. The timers
+run these files as root, so `install.sh` stops if another user could change the
+folder or any folder above it. That rules out places like `/home/someuser`.
+
+Either clone it on the server, as root:
 
 ```bash
-ssh root@YOUR_VPS_IP "mkdir -p /root/server-report-src"
-scp report.sh install.sh uninstall.sh README.md .env.example server-report.service server-report.timer.in server-check.service server-check.timer.in root@YOUR_VPS_IP:/root/server-report-src/
+git clone YOUR_REPOSITORY_URL /root/server-report
+```
+
+Or copy it from your computer. Replace `YOUR_VPS_IP` with the address of your server
+and run this in the project folder. It works the same in PowerShell on Windows and
+in a terminal on Mac or Linux:
+
+```bash
+ssh root@YOUR_VPS_IP "mkdir -p /root/server-report"
+scp report.sh install.sh uninstall.sh README.md .env.example .gitignore server-report.service.in server-report.timer.in server-check.service.in server-check.timer.in root@YOUR_VPS_IP:/root/server-report/
 ```
 
 ## 3. Install
@@ -77,30 +88,33 @@ scp report.sh install.sh uninstall.sh README.md .env.example server-report.servi
 On the server, as root:
 
 ```bash
-bash /root/server-report-src/install.sh   # installs, and creates the settings file
-nano /root/.server-report.env             # fill in the webhook, keys and times
-bash /opt/server-report/install.sh        # applies the times, sends a test message
+cd /root/server-report
+bash install.sh   # sets up the timers and creates .env
+nano .env         # fill in the webhook, keys and times
+bash install.sh   # applies the times and sends a test message
 ```
 
 The test message lists what answered and when the next report comes. If it does
 not arrive, `install.sh` says why.
 
-`install.sh` is safe to run again and never overwrites your settings. The only
-thing it downloads is `jq`, from Ubuntu's own packages.
+`install.sh` is safe to run again and never overwrites your `.env`. The only thing
+it downloads is `jq`, from Ubuntu's own packages.
 
 | What | Where |
 | --- | --- |
-| Code | `/opt/server-report` |
-| Settings and secrets | `/root/.server-report.env` (root only, chmod 600) |
+| Code | the project folder |
+| Settings and secrets | `.env` in the project folder (root only, chmod 600) |
 | Saved numbers, full report | `/var/lib/server-report/state.json` |
 | Saved numbers, hourly check | `/var/lib/server-report/check-state.json` |
-| Timers | `/etc/systemd/system/server-report.timer` and `server-check.timer` |
+| Services and timers | `server-report.*` and `server-check.*` in `/etc/systemd/system` |
+
+The folder name may have letters, digits, spaces and `. _ - + @`.
 
 ## Settings
 
-All settings are plain `KEY=value` lines in `/root/.server-report.env`. Only the
+All settings are plain `KEY=value` lines in `.env` in the project folder. Only the
 webhook is required. A value still containing `YOUR_` counts as empty. The script
-refuses to run if anyone but root can read the file.
+refuses to run if anyone but root can read the file. `.gitignore` keeps it out of git.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -123,8 +137,7 @@ refuses to run if anyone but root can read the file.
 | `IGNORE_HOSTS`, `IGNORE_APPS` | empty | Comma-separated. `*.example.com` covers all its subdomains |
 
 After changing `TIMEZONE`, `REPORT_HOURS` or `REPORT_WINDOW_HOURS`, run
-`/opt/server-report/install.sh` again. The timers cannot read the settings file, so
-`install.sh` writes them. Other settings work from the next run.
+`install.sh` again. The timers cannot read `.env`, so `install.sh` writes them. Other settings work from the next run.
 
 `REPORT_HOURS` and `REPORT_WINDOW_HOURS` belong together. For reports at 9 AM and
 9 PM that leave no gaps, use `REPORT_HOURS=9,21` and `REPORT_WINDOW_HOURS=12`.
@@ -132,18 +145,21 @@ After changing `TIMEZONE`, `REPORT_HOURS` or `REPORT_WINDOW_HOURS`, run
 
 ## Try it
 
+Run these as root in the project folder. They also work from anywhere else with the
+full path, such as `bash /root/server-report/report.sh --test`.
+
 Test message, to see if everything is connected. A second webhook is tested too. It
 runs only when you start it or run `install.sh`, and does not touch saved numbers:
 
 ```bash
-/opt/server-report/report.sh --test
+bash report.sh --test
 ```
 
 Dry run. It collects real data and prints the message, but sends and saves nothing:
 
 ```bash
-/opt/server-report/report.sh --dry-run
-/opt/server-report/report.sh --check --dry-run
+bash report.sh --dry-run
+bash report.sh --check --dry-run
 ```
 
 Paste the JSON into Slack's [Block Kit Builder](https://app.slack.com/block-kit-builder)
@@ -171,20 +187,35 @@ journalctl -u server-check -f                      # follow the hourly check
 If Slack does not accept a message, the script tries twice more, then stops with
 an error. You see it in `journalctl` and in `systemctl --failed`.
 
-## Update and remove
+## Update, move and remove
 
-**Update:** copy the files again as in step 2, then run
-`bash /root/server-report-src/install.sh`. Settings and saved numbers stay. It sends
-the test message once at the end.
+**Update:** run `git pull` in the project folder, or copy the files again as in
+step 2. The next run uses the new code. Then run `bash install.sh` once, in case the
+service files changed. Settings and saved numbers stay. It sends the test message
+at the end.
+
+**Move:** you can move or rename the project folder. The timers then still point to
+the old place and fail, so run `bash install.sh` again in the new one:
+
+```bash
+mv /root/server-report /root/my-reports
+bash /root/my-reports/install.sh
+```
+
+**Coming from an older version** that lived in `/opt/server-report`: just run the new
+`install.sh`. It copies your settings from `/root/.server-report.env` if the project
+folder has no `.env` yet, then removes the old copy and tells you what it did. If
+the project folder already has different settings, the old settings file stays and
+you decide what to do with it.
 
 **Remove:**
 
 ```bash
-bash /opt/server-report/uninstall.sh          # keeps settings and saved numbers
-bash /opt/server-report/uninstall.sh --purge  # deletes those too
+bash uninstall.sh          # keeps the folder, settings and saved numbers
+bash uninstall.sh --purge  # deletes the settings and saved numbers too
 ```
 
-Then delete `/root/server-report-src`, and the webhook, token and API key in Slack,
+Then delete the project folder, and the webhook, token and API key in Slack,
 Cloudflare and Dokploy.
 
 ## When it warns
@@ -245,11 +276,12 @@ The script asks for your limit on every run and splits its requests to fit.
 
 - Secrets reach `curl` through stdin, so they never show in the process list. They
   are not printed or logged.
-- The settings file is read as text and never executed.
+- `.env` is read as text and never executed.
+- `install.sh` stops if anyone but root could change the files that run as root.
 - Saved numbers, the lock and temp files can be read by root only.
 - Everything uses https with certificate checks, except Dokploy on localhost.
-- The services can write to `/var/lib/server-report` only, and see nothing of
-  `/root` except the settings file.
+- The services can write to `/var/lib/server-report` only. They see the project
+  folder, but nothing else in `/root` or `/home`.
 - Access to the Docker socket is as powerful as root, and systemd cannot narrow
   that. The script only uses Docker's read commands: `ps`, `info`, `inspect`,
   `stats`, `service ls`, `service inspect` and `service ps`.

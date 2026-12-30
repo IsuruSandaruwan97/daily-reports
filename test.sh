@@ -136,15 +136,17 @@ chmod +x "$ROOT/bin/"*
 # Each test runs in its own folder and its own process.
 setup() {
   FAKE=$ROOT/$1
-  export FAKE SERVER_REPORT_ENV_FILE=$FAKE/env SERVER_REPORT_STATE_DIR=$FAKE/state SERVER_REPORT_PROC_DIR=$FAKE/proc
+  PROJECT="$FAKE/my project" # the space is on purpose
+  export FAKE SERVER_REPORT_STATE_DIR=$FAKE/state SERVER_REPORT_PROC_DIR=$FAKE/proc
   export PATH=$ROOT/bin:$PATH
-  mkdir -p "$FAKE/proc"
+  mkdir -p "$FAKE/proc" "$PROJECT"
+  cp -- "$HERE/report.sh" "$PROJECT/"
   : >"$FAKE/failed"
   printf '1000000.00 5000.00\n' >"$FAKE/proc/uptime"
   printf '0.42 0.38 0.31 1/300 999\n' >"$FAKE/proc/loadavg"
   printf 'processor : 0\nprocessor : 1\nprocessor : 2\nprocessor : 3\n' >"$FAKE/proc/cpuinfo"
   meminfo 5000000
-  cat >"$FAKE/env" <<'E'
+  cat >"$PROJECT/.env" <<'E'
 # test settings
 SLACK_WEBHOOK_URL=https://hooks.slack.com/services/FAKE/MAIN/fakefakefake
 CF_API_TOKEN=cf-fake-token
@@ -153,7 +155,7 @@ DOKPLOY_BUTTON_URL=https://dokploy.example.com
 CLOUDFLARE_BUTTON_URL=https://dash.cloudflare.com/
 REPORT_NAME=Test server
 E
-  chmod 600 "$FAKE/env"
+  chmod 600 "$PROJECT/.env"
   world 4
 }
 
@@ -193,14 +195,14 @@ world() {
 set_env() {
   local pair
   for pair in "$@"; do
-    sed -i "/^${pair%%=*}=/d" "$FAKE/env"
-    printf '%s\n' "$pair" >>"$FAKE/env"
+    sed -i "/^${pair%%=*}=/d" "$PROJECT/.env"
+    printf '%s\n' "$pair" >>"$PROJECT/.env"
   done
 }
 
 change() { jq "$@" "$FAKE/world.json" >"$FAKE/w" && mv "$FAKE/w" "$FAKE/world.json"; }
 app_down() { change --arg k "app-$1-x1y2z3" '(.services[] | select(.name == $k)).run = 0 | .containers |= map(select(.labels["com.docker.swarm.service.name"] != $k))'; }
-run() { SERVER_REPORT_NOW=$1 bash "$HERE/report.sh" "${@:2}" >"$FAKE/out" 2>"$FAKE/err"; }
+run() { SERVER_REPORT_NOW=$1 bash "$PROJECT/report.sh" "${@:2}" >"$FAKE/out" 2>"$FAKE/err"; }
 forget() { rm -f "$FAKE/sent.json" "$FAKE/sent_to"; }
 
 # check NAME COMMAND...: the command has to succeed.
@@ -362,15 +364,15 @@ test_hostile_input() {
 # --- Tests: settings and sending ---------------------------------------------
 
 test_env_file() {
-  chmod 644 "$FAKE/env"
+  chmod 644 "$PROJECT/.env"
   run "$T21"
   check 'readable file refused' [ $? -ne 0 ]
   check 'says why' grep -q 'other users can access' "$FAKE/err"
-  chmod 600 "$FAKE/env"
-  printf 'REPORT_NAME=$(touch %s/executed)`touch %s/executed`\n' "$FAKE" "$FAKE" >>"$FAKE/env"
+  chmod 600 "$PROJECT/.env"
+  printf 'REPORT_NAME=$(touch %s/executed)`touch %s/executed`\n' "$FAKE" "$FAKE" >>"$PROJECT/.env"
   run "$T21"
   check 'never executed' [ ! -e "$FAKE/executed" ]
-  printf 'DOKPLOY_API_URL=http://203.0.113.9:3000\n' >>"$FAKE/env"
+  printf 'DOKPLOY_API_URL=http://203.0.113.9:3000\n' >>"$PROJECT/.env"
   run "$T21"
   check 'plain http to another host refused' [ $? -ne 0 ]
 }
@@ -384,6 +386,39 @@ test_no_secrets() {
   run "$T21"
   cat "$FAKE/curl_args" "$FAKE/docker_calls" "$FAKE/sent.json" "$FAKE/state/"*.json >>"$FAKE/err"
   check 'nothing leaked' [ "$(grep -cE 'cf-fake-token|dokploy-fake-key|fakefakefake|must-not-show' "$FAKE/err")" = 0 ]
+}
+
+test_any_folder() {
+  # As systemd starts it: from / and with a full path
+  (cd / && run "$T21")
+  check 'from the root folder' has 'Test server'
+  forget
+  (cd "$PROJECT" && SERVER_REPORT_NOW=$T21 bash report.sh >"$FAKE/out" 2>"$FAKE/err")
+  check 'from its own folder' has 'Test server'
+  forget
+  # The .env next to a symlink is not the right one
+  mkdir -p "$FAKE/links"
+  printf 'REPORT_NAME=Wrong one\n' >"$FAKE/links/.env"
+  chmod 600 "$FAKE/links/.env"
+  ln -s "$PROJECT/report.sh" "$FAKE/links/one"
+  ln -s one "$FAKE/links/two"
+  (cd "$FAKE/links" && SERVER_REPORT_NOW=$T21 bash two >"$FAKE/out" 2>"$FAKE/err")
+  check 'through two symlinks' has 'Test server'
+  forget
+  ln -s "$PROJECT" "$FAKE/folder"
+  (cd "$FAKE" && SERVER_REPORT_NOW=$T21 bash folder/report.sh >"$FAKE/out" 2>"$FAKE/err")
+  check 'through a symlinked folder' has 'Test server'
+}
+
+test_no_env_file() {
+  rm "$PROJECT/.env"
+  run "$T21"
+  check 'missing file is an error' [ $? -ne 0 ]
+  check 'says what to do' grep -qF "$PROJECT/.env is missing. Run install.sh first." "$FAKE/err"
+  printf 'x\n' >"$FAKE/elsewhere"
+  ln -s "$FAKE/elsewhere" "$PROJECT/.env"
+  run "$T21"
+  check 'symlink refused' grep -q 'must be a normal file' "$FAKE/err"
 }
 
 test_dry_run() {
@@ -431,7 +466,7 @@ test_connected() {
 }
 
 test_connected_two_webhooks() {
-  printf 'SLACK_ALERT_WEBHOOK_URL=https://hooks.slack.com/services/FAKE/ALERT/fakefakefake\n' >>"$FAKE/env"
+  printf 'SLACK_ALERT_WEBHOOK_URL=https://hooks.slack.com/services/FAKE/ALERT/fakefakefake\n' >>"$PROJECT/.env"
   run "$T21" --test
   check 'both tested' [ "$(grep -oE 'MAIN|ALERT' "$FAKE/sent_to" | tr '\n' ' ')" = 'MAIN ALERT ' ]
   check 'says which channel' has 'Problems come to this channel.'
@@ -453,7 +488,7 @@ test_missing_settings() {
   check 'placeholder counts as missing' [ "$(cat "$FAKE/out")" = SLACK_WEBHOOK_URL ]
   run "$T21" --skipped
   check 'optional part listed' [ "$(cat "$FAKE/out")" = CF_API_TOKEN ]
-  check 'never started by systemd' [ "$(cat "$HERE"/*.service "$HERE"/*.timer.in | grep -c -- --test)" = 0 ]
+  check 'never started by systemd' [ "$(cat "$HERE"/*.service.in "$HERE"/*.timer.in | grep -c -- --test)" = 0 ]
 }
 
 test_schedule() {
@@ -471,11 +506,11 @@ test_schedule() {
 
 test_bad_values() {
   local bad
-  cp "$FAKE/env" "$FAKE/good"
+  cp "$PROJECT/.env" "$FAKE/good"
   for bad in TIMEZONE=Mars/Base TIMEZONE=../../etc/passwd 'TIMEZONE=UTC; id' REPORT_HOURS=24 REPORT_HOURS=9-21 \
     REPORT_HOURS=9,,21 'REPORT_HOURS=$(id)' DAILY_TOTAL_HOUR=8 REPORT_WINDOW_HOURS=0 REPORT_WINDOW_HOURS=25 \
     CHECK_WINDOW_HOURS=x MAX_DISK_PERCENT=100 MIN_FREE_MEMORY_MB=1GB MAX_5XX_ERRORS=-1; do
-    cp "$FAKE/good" "$FAKE/env"
+    cp "$FAKE/good" "$PROJECT/.env"
     set_env "$bad"
     run "$T21" --schedule
     check "refused: $bad" [ $? -ne 0 ]
@@ -484,12 +519,12 @@ test_bad_values() {
 }
 
 test_defaults() {
-  printf 'SLACK_WEBHOOK_URL=https://hooks.slack.com/services/FAKE/MAIN/fakefakefake\n' >"$FAKE/env"
+  printf 'SLACK_WEBHOOK_URL=https://hooks.slack.com/services/FAKE/MAIN/fakefakefake\n' >"$PROJECT/.env"
   run "$T21"
   check 'one setting is enough' [ $? -eq 0 ]
   check 'default name' has 'Server report'
   check 'default period' has '6:00 PM to 9:00 PM'
-  : >"$FAKE/env"
+  : >"$PROJECT/.env"
   run "$T21"
   check 'no webhook is an error' grep -q 'SLACK_WEBHOOK_URL is required' "$FAKE/err"
 }
@@ -698,7 +733,7 @@ test_check_limits() {
 }
 
 test_check_webhooks() {
-  printf 'SLACK_ALERT_WEBHOOK_URL=https://hooks.slack.com/services/FAKE/ALERT/fakefakefake\n' >>"$FAKE/env"
+  printf 'SLACK_ALERT_WEBHOOK_URL=https://hooks.slack.com/services/FAKE/ALERT/fakefakefake\n' >>"$PROJECT/.env"
   app_down api
   run "$T21" --check
   check 'alerts go to the second webhook' grep -q ALERT "$FAKE/sent_to"

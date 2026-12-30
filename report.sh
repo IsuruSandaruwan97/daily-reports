@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # server-report: posts server and website reports to Slack.
-# All settings come from the env file. There is nothing to edit in here.
+# All settings come from the .env file next to it. There is nothing to edit here.
 #
 #   report.sh --full       full report, up to the last report hour (default)
 #   report.sh --check      hourly check, posts only when something changed
@@ -30,8 +30,12 @@ readonly LOCK_WAIT=600
 readonly CF_TIME_BUDGET=240           # seconds for all Cloudflare calls together
 readonly CF_API='https://api.cloudflare.com/client/v4'
 
+# The project folder is wherever this file really is, also through symlinks.
+SELF=$(readlink -f -- "${BASH_SOURCE[0]}")
+readonly PROJECT_DIR=${SELF%/*}
+readonly ENV_FILE=$PROJECT_DIR/.env
+
 # These can only be changed by root's own environment. The tests use them.
-ENV_FILE=${SERVER_REPORT_ENV_FILE:-/root/.server-report.env}
 STATE_DIR=${SERVER_REPORT_STATE_DIR:-/var/lib/server-report}
 PROC_DIR=${SERVER_REPORT_PROC_DIR:-/proc}
 NOW=${SERVER_REPORT_NOW:-$(date +%s)}
@@ -60,10 +64,10 @@ load_env() {
 
   [[ -e $ENV_FILE ]] || die "$ENV_FILE is missing. Run install.sh first."
   [[ -f $ENV_FILE && ! -L $ENV_FILE ]] || die "$ENV_FILE must be a normal file."
-  [[ $(stat -c %u -- "$ENV_FILE") == 0 ]] || die "$ENV_FILE must be owned by root."
+  [[ $(stat -c %u -- "$ENV_FILE") == 0 ]] || die "$ENV_FILE must be owned by root. Run: chown root:root '$ENV_FILE'"
   mode=$(stat -c %a -- "$ENV_FILE")
   (((8#$mode & 8#077) == 0)) ||
-    die "other users can access $ENV_FILE. Run: chmod 600 $ENV_FILE"
+    die "other users can access $ENV_FILE. Run: chmod 600 '$ENV_FILE'"
 
   while IFS= read -r line || [[ -n $line ]]; do
     n=$((n + 1))

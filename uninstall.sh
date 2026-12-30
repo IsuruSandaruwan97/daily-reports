@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 #
-# Removes server-report. Your settings and saved numbers stay,
-# unless you add --purge. jq stays installed either way.
+# Stops server-report and removes it from systemd. This folder, your settings
+# and the saved numbers stay. Add --purge to delete the settings and the saved
+# numbers too. jq stays installed either way.
 
 set -euo pipefail
 
-readonly APP_DIR=/opt/server-report
-readonly ENV_FILE=/root/.server-report.env
+SELF=$(readlink -f -- "${BASH_SOURCE[0]}")
+readonly PROJECT_DIR=${SELF%/*}
+readonly ENV_FILE=$PROJECT_DIR/.env
 readonly STATE_DIR=/var/lib/server-report
 readonly UNIT_DIR=/etc/systemd/system
 readonly UNITS=(server-report.service server-report.timer server-check.service server-check.timer)
@@ -25,14 +27,10 @@ main() {
   systemctl disable --now --quiet server-report.timer server-check.timer 2>/dev/null || true
   systemctl stop server-report.service server-check.service 2>/dev/null || true
   for unit in "${UNITS[@]}"; do
-    rm -f -- "$UNIT_DIR/$unit" "$APP_DIR/$unit" "$APP_DIR/$unit.in"
+    rm -f -- "$UNIT_DIR/$unit"
   done
   systemctl daemon-reload
   systemctl reset-failed server-report.service server-check.service 2>/dev/null || true
-
-  # Only files install.sh put there. Anything you added yourself stays.
-  rm -f -- "$APP_DIR"/{report.sh,install.sh,uninstall.sh,README.md,.env.example}
-  rmdir -- "$APP_DIR" 2>/dev/null || true
 
   if ((purge)); then
     rm -f -- "$ENV_FILE" "$STATE_DIR"/{state.json,check-state.json,lock}
@@ -42,6 +40,7 @@ main() {
   else
     printf 'Removed. Kept %s and %s. Use --purge to delete them too.\n' "$ENV_FILE" "$STATE_DIR"
   fi
+  printf 'You can now delete the folder %s yourself.\n' "$PROJECT_DIR"
 }
 
 main "$@"
